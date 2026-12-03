@@ -1,4 +1,9 @@
-"""TD3+BC online update step."""
+"""离线/仿真侧的训练封装 (非 LeRobot PreTrainedPolicy).
+
+持有: RLTPolicy (推理用) + TwinCritic + target_critic.
+一步更新: critic_update / actor_update / soft_update_target.
+真机主路径更多走 ChunkACPolicy.forward + online_cli; 本模块供算法实验与 token 训练辅助.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +18,9 @@ from rlt_so101_dual.core.policy import RLTPolicy
 from rlt_so101_dual.core.rl_token import RLTokenModule
 from rlt_so101_dual.core.utils import soft_update
 
+
 class RLTAlgorithm:
+    """训练包装器: policy + critic + target critic (本身不是 nn.Module)."""
 
     def __init__(self, policy: RLTPolicy, config: RLTConfig):
         self.policy = policy
@@ -51,7 +58,10 @@ class RLTAlgorithm:
         grad_clip: float = 1.0,
     ) -> float:
         """Single critic gradient step with gradient clipping."""
-        loss = critic_loss(self.critic, self.target_critic, self.policy.actor, batch, gamma, C)
+        loss = critic_loss(
+            self.critic, self.target_critic, self.policy.actor, batch, gamma, C,
+            action_clip_delta=self.config.training.actor_action_clip_delta,
+        )
         critic_optimizer.zero_grad()
         loss.backward()
         if grad_clip > 0:
@@ -67,7 +77,10 @@ class RLTAlgorithm:
         grad_clip: float = 1.0,
     ) -> float:
         """Single actor gradient step with gradient clipping."""
-        loss = actor_loss(self.policy.actor, self.critic, batch, beta)
+        loss = actor_loss(
+            self.policy.actor, self.critic, batch, beta,
+            action_clip_delta=self.config.training.actor_action_clip_delta,
+        )
         actor_optimizer.zero_grad()
         loss.backward()
         if grad_clip > 0:

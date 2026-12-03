@@ -1,4 +1,9 @@
-"""RL Token LeRobot policy (Stage B)."""
+"""LeRobot 策略 ``rlt_token``: 在冻/可微调的 pi0.5 上训 RL Token 重建.
+
+前向抓 VLA prefix tokens -> RLTokenModule 重建损失.
+训完路径交给 transition-cache / rlt_ac / online-train 作冻结编码器.
+CLI: ``rlt-so101-dual-train-rl-token``.
+"""
 
 from __future__ import annotations
 
@@ -28,6 +33,7 @@ log = logging.getLogger(__name__)
 
 VLA_SAFETENSORS_FILE = "vla.safetensors"
 
+
 def _load_pi05_config_from_dir(pretrained_path: str) -> PI05Config:
     """Load a PI05Config from a ckpt dir, stripping the ``type`` polymorphic field.
 
@@ -49,6 +55,7 @@ def _load_pi05_config_from_dir(pretrained_path: str) -> PI05Config:
     finally:
         Path(tmp_path).unlink(missing_ok=True)
 
+
 def _load_norm_stats(path: str | None) -> Tensor | None:
     """Load per-dim std for weighted reconstruction loss.
 
@@ -67,7 +74,14 @@ def _load_norm_stats(path: str | None) -> Tensor | None:
         return blob.to(dtype=torch.float32)
     raise ValueError(f"unrecognized norm_stats payload at {path}: keys={list(blob) if isinstance(blob, dict) else type(blob)}")
 
+
 class RLTokenPolicy(PreTrainedPolicy):
+    """仅训练: 在冻 pi0.5 上拟合 RLTokenModule 重建损失.
+
+    forward 返回重建 loss (+ 可选 vla_ft_weight>0 的监督项).
+    VLA 藏在 __dict__, 不进 safetensors / optimizer.
+    部署请用 ChunkACPolicy; 本类推理路径会 raise.
+    """
 
     config_class = RLTokenPolicyConfig
     name = "rlt_token"
@@ -112,6 +126,13 @@ class RLTokenPolicy(PreTrainedPolicy):
 
     def _load_pi05_backbone(self) -> PI05Policy:
         from rlt_so101_dual.adapters.lerobot.policies.pi05_low_mem import load_pi05_policy_low_mem
+        from rlt_so101_dual.adapters.lerobot.checkpoint_binding import validate_vla_binding
+
+        if self.config.vla_fingerprint:
+            validate_vla_binding(
+                self.config.vla_pretrained_path, self.config.vla_pretrained_path,
+                self.config.vla_fingerprint,
+            )
 
         pi05_cfg = _load_pi05_config_from_dir(self.config.vla_pretrained_path)
         pi05_cfg.dtype = self.config.vla_dtype
@@ -134,8 +155,8 @@ class RLTokenPolicy(PreTrainedPolicy):
     def _compute_num_image_tokens(self, pi05: PI05Policy) -> int:
         pwx = pi05.model.paligemma_with_expert
         vision_cfg = pwx.paligemma.config.vision_config
-        tokens_per_camera = (self.config.image_resolution[0] // vision_cfg.patch_size) ** 2
-        num_cameras = len(self.config.camera_keys)
+        tokens_per_camera = (pi05.config.image_resolution[0] // vision_cfg.patch_size) ** 2
+        num_cameras = len(pi05.config.image_features)
         return tokens_per_camera * num_cameras
 
     # ------------------------------------------------------------------

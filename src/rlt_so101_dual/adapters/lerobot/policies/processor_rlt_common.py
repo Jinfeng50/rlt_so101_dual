@@ -29,6 +29,7 @@ def _read_tokenizer_path(vla_pretrained_path: str) -> str:
 def load_sft_pi05_processors(
     vla_pretrained_path: str,
     tokenizer_path: str | None = None,
+    device: str | None = None,
 ) -> tuple[
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
@@ -52,11 +53,19 @@ def load_sft_pi05_processors(
             "tokenizer": tokenizer,
         }
     }
+    if device is not None:
+        overrides["device_processor"] = {"device": device}
     pre = PolicyProcessorPipeline.from_pretrained(
         pretrained_model_name_or_path=vla_pretrained_path,
         config_filename=f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json",
         overrides=overrides,
     )
+    # LeRobot omits tokenizer_name on save when the constructor's tokenizer
+    # object remains set. Runtime uses input_tokenizer; keep the serializable
+    # name so the emitted Stage2 processor can be reloaded independently.
+    for step in pre.steps:
+        if type(step).__name__ == "TokenizerProcessorStep":
+            step.tokenizer = None
     post = PolicyProcessorPipeline.from_pretrained(
         pretrained_model_name_or_path=vla_pretrained_path,
         config_filename=f"{POLICY_POSTPROCESSOR_DEFAULT_NAME}.json",

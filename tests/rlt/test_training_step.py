@@ -195,6 +195,7 @@ def test_lerobot_ac_actor_loss_does_not_add_critic_grads(batch):
         actor_update_interval=2,
         beta=1.0,
         target_q_clip=100.0,
+        actor_action_clip_delta=None,
     )
     policy.actor = ChunkActor(STATE_DIM, CHUNK_DIM, hidden_dim=32, num_layers=2)
     policy.critic = TwinCritic(STATE_DIM, CHUNK_DIM, hidden_dim=32, num_layers=2)

@@ -4,7 +4,6 @@ import logging
 from collections.abc import Iterator
 
 import torch
-import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from rlt_so101_dual.core.interfaces import Observation
@@ -37,7 +36,7 @@ class RLTDemoDataset(Dataset):
         repo_id: str = "rlt_demo",
         chunk_length: int = 50,
         camera_keys: list[str] | None = None,
-        image_size: tuple[int, int] = (224, 224),
+        image_size: tuple[int, int] | None = (224, 224),
         state_key: str = "observation.state",
         action_key: str = "action",
         normalize_actions: bool = False,
@@ -119,7 +118,8 @@ class RLTDemoDataset(Dataset):
         (extra_episode_metadata=...)`` in ``lerobot_record.py`` around the episode-
         end hook. Canonical labels are ``"success"`` / ``"failure"`` (strings); bool
         and 0/1 numeric are also accepted. Strict on missing column: any dataset
-        that lacks ``episode_success`` must be relabeled before use.
+        that lacks ``episode_success`` must be relabeled before use — see
+        docs/rlt/rlt_pipeline_review_20260415_1839.md S2-2.
         """
         raw = self._dataset.meta.episodes["episode_success"][episode_idx]
         if isinstance(raw, str):
@@ -151,9 +151,10 @@ class RLTDemoDataset(Dataset):
             if img.ndim == 3 and img.shape[0] != 3 and img.shape[-1] == 3:
                 img = img.permute(2, 0, 1)
             # Resize if needed
-            h, w = self._image_size
-            if img.shape[1] != h or img.shape[2] != w:
-                img = F.interpolate(img.unsqueeze(0), size=(h, w), mode="bilinear", align_corners=False).squeeze(0)
+            if self._image_size is not None and tuple(img.shape[1:]) != self._image_size:
+                from lerobot.policies.pi05.modeling_pi05 import resize_with_pad_torch
+
+                img = resize_with_pad_torch(img.unsqueeze(0), *self._image_size).squeeze(0)
             # Use short camera name (e.g. "left_wrist" not "observation.images.left_wrist")
             short_name = cam_key.split(".")[-1]
             result[short_name] = img
@@ -208,7 +209,7 @@ def make_demo_loader(
     chunk_length: int = 50,
     repo_id: str = "rlt_demo",
     camera_keys: list[str] | None = None,
-    image_size: tuple[int, int] = (224, 224),
+    image_size: tuple[int, int] | None = (224, 224),
     num_workers: int = 2,
     device: str = "cuda",
     tolerance_s: float = 0.04,
@@ -234,6 +235,8 @@ def make_demo_loader(
         drop_last=True,
         pin_memory=(device != "cpu"),
     )
+    if len(loader) == 0:
+        raise ValueError("Demo dataset is smaller than batch_size; no full training batch is available.")
 
     def _cycle_with_cleanup() -> Iterator[tuple[Observation, torch.Tensor]]:
         """Restart the DataLoader each epoch to avoid memory accumulation."""
@@ -248,3 +251,15 @@ def make_demo_loader(
             gc.collect()
 
     return _cycle_with_cleanup()
+
+
+def prepare_token_batch(obs: Observation, actions: torch.Tensor, preprocessor, task: str) -> dict:
+    """Raw dataset units -> the exact saved SFT pipeline, once per batch.
+
+    Keep original image sizes here. PI05Policy applies its own resize/padding,
+    and the saved pipeline owns camera renaming, QUANTILES and state tokenization.
+    """
+    raw = {f"observation.images.{key}": image for key, image in obs.images.items()}
+    raw.update({"observation.state": obs.proprio, "action": actions,
+                "task": [task] * obs.proprio.shape[0]})
+    return preprocessor(raw)

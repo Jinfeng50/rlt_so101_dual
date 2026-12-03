@@ -7,6 +7,7 @@ import torch
 from torch import Tensor, nn
 
 from rlt_so101_dual.core.actor import ChunkActor
+from rlt_so101_dual.core.action_transform import constrain_action
 from rlt_so101_dual.core.phase_controller import PhaseController
 from rlt_so101_dual.core.rl_token import RLTokenModule
 from rlt_so101_dual.core.utils import flatten_chunk, postprocess_prefix_tokens, unflatten_chunk
@@ -30,10 +31,14 @@ class PrefixOutputCapture:
         token_pool_size: int = 64,
         image_only: bool = False,
         num_image_tokens: int = 0,
+        active_camera_indices: list[int] | None = None,
+        num_per_camera: int = 0,
     ):
         self.token_pool_size = token_pool_size
         self.image_only = image_only
         self.num_image_tokens = num_image_tokens
+        self.active_camera_indices = active_camera_indices
+        self.num_per_camera = num_per_camera
         self._captured: Tensor | None = None
         self._original_forward = None
         self._target = None
@@ -63,6 +68,8 @@ class PrefixOutputCapture:
                     image_only=capture.image_only,
                     num_image_tokens=capture.num_image_tokens,
                     pool_size=capture.token_pool_size,
+                    active_camera_indices=capture.active_camera_indices,
+                    num_per_camera=capture.num_per_camera,
                 )
             return result
 
@@ -237,14 +244,7 @@ class RLTActionModifier(nn.Module):
         # claims: |executed - ref| came out at 3.737 while the bound said 0.1.
         # The delta bound below is the real guarantee and it is relative to ref,
         # which is where safety actually comes from.
-        chunk = unflatten_chunk(mu, self.chunk_length)
-        if self.action_clip_delta is not None:
-            # Safety bound: limit how far the (possibly still-training) RL
-            # actor's output may deviate from the VLA reference chunk, on
-            # top of the residual-actor zero-init. Guards against a partially
-            # trained actor producing large jumps on real hardware.
-            delta = (chunk - ref_chunk).clamp(-self.action_clip_delta, self.action_clip_delta)
-            chunk = ref_chunk + delta
+        chunk = constrain_action(unflatten_chunk(mu, self.chunk_length), ref_chunk, self.action_clip_delta)
         self._last_state_vec = state_vec.detach().clone()
         self._last_ref_chunk = ref_chunk.detach().clone()
         if should_log:
