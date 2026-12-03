@@ -68,7 +68,7 @@ def _checkpoint_identity(path: str | None) -> dict[str, Any]:
     """job_name / steps / dataset.repo_id from a checkpoint's train_config.json.
 
     Enough to tell two of our own checkpoints apart -- three of the four fields
-    README / docs say to read before trusting any checkpoint -- without
+    CLAUDE.md section 6 says to read before trusting any checkpoint -- without
     hashing ~1 GB of weights on every resume.
 
     An unreadable config answers all-None, which compares equal to another
@@ -461,6 +461,10 @@ class OnlineRLTrainer:
         p, c = self.policy_cfg, self.cfg
         return {
             "task": self.task,
+            # Older snapshots used a different Bellman action (absolute +-1
+            # clipping). Do not silently mix that objective with a resumed run.
+            "action_transform_version": 1,
+            "actor_action_clip_delta": getattr(p, "actor_action_clip_delta", None),
             "gamma": p.gamma,
             "time_decay": c.time_decay,
             "milestone_reward": c.milestone_reward,

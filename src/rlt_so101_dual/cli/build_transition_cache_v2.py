@@ -1,5 +1,10 @@
-"""CLI: build transition cache for offline RL."""
+"""CLI: ``rlt-so101-dual-build-transition-cache-v2`` - 为 ChunkACPolicy 预计算块级转移.
 
+对 LeRobotDataset 每一基准帧跑 pi0.5 + 已训 RL-token, 写出
+(state_vec, exec_chunk, ref_chunk, reward_seq, ...) 到磁盘, 供离线 AC 加载.
+
+v2: preprocessor 直接来自 SFT pi05, 与部署归一化对齐; 按 episode 落盘防中断全丢.
+"""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +27,7 @@ from rlt_so101_dual.adapters.lerobot.offline_dataset import (
     _encoded_to_transitions,
     build_overlap_frame_indices,
 )
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
@@ -51,10 +57,12 @@ def parse_args() -> argparse.Namespace:
                    help="Call torch.cuda.empty_cache() every N batches.")
     return p.parse_args()
 
+
 def _log(msg: str) -> None:
     """Unbuffered timestamped log line."""
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
+
 
 def _get_episode_success(dataset: LeRobotDataset, episode_idx: int) -> bool:
     """Per-episode success flag, matching RLTDemoDataset.get_episode_success semantics."""
@@ -70,6 +78,7 @@ def _get_episode_success(dataset: LeRobotDataset, episode_idx: int) -> bool:
     elif isinstance(raw, (int, float)) and raw in (0, 1):
         return bool(raw)
     raise ValueError(f"Unrecognized episode_success value for episode {episode_idx}: {raw!r}")
+
 
 def _encode_episode(
     pi05,
@@ -186,12 +195,14 @@ def _encode_episode(
     # field rather than dataclasses.asdict(), which deep-copies every tensor.
     return [{f.name: getattr(t, f.name) for f in dataclasses.fields(t)} for t in transitions]
 
+
 def _save_partial(out_dir: pathlib.Path, split: str, transitions: list, label: str) -> None:
     path = out_dir / f"chunk_transitions_{split}.pt"
     tmp = out_dir / f".chunk_transitions_{split}.tmp.pt"
     torch.save(transitions, tmp)
     tmp.replace(path)
     _log(f"  [{label}] checkpointed {len(transitions)} transitions -> {path.name}")
+
 
 def main() -> None:
     sys.stdout.reconfigure(line_buffering=True)
@@ -206,13 +217,20 @@ def main() -> None:
     _log(f"args: {vars(args)}")
     _log(f"load RLTokenPolicy from {args.rl_token_policy_path}")
     RLTokenPolicyConfig.ensure_registered()
-    policy = RLTokenPolicy.from_pretrained(args.rl_token_policy_path).to(args.device).eval()
-    cfg = policy.config
-    # Override the policy's recorded vla path so the preprocessor we load is the
-    # SFT pi05's, even if the RL Token ckpt was trained against a different one.
+    from lerobot.configs.policies import PreTrainedConfig
+    from rlt_so101_dual.adapters.lerobot.checkpoint_binding import validate_vla_binding
+
+    cfg = PreTrainedConfig.from_pretrained(args.rl_token_policy_path)
+    if not isinstance(cfg, RLTokenPolicyConfig):
+        raise TypeError("Expected an rlt_token checkpoint")
+    if not cfg.vla_fingerprint:
+        validate_vla_binding(cfg.vla_pretrained_path, args.vla_pretrained_path, None)
+    # Set the paired/relocated VLA BEFORE loading either weights or processors.
     cfg.vla_pretrained_path = args.vla_pretrained_path
+    cfg.device = args.device
     if args.tokenizer_path is not None:
         cfg.tokenizer_path = args.tokenizer_path
+    policy = RLTokenPolicy.from_pretrained(args.rl_token_policy_path, config=cfg).to(args.device).eval()
 
     _log(f"load preprocessor from SFT pi05 dir {args.vla_pretrained_path}")
     preprocessor, _ = make_rlt_token_pre_post_processors(config=cfg)
@@ -242,6 +260,8 @@ def main() -> None:
         token_pool_size=cfg.token_pool_size,
         image_only=cfg.image_only,
         num_image_tokens=policy._num_image_tokens,
+        active_camera_indices=cfg.active_camera_indices,
+        num_per_camera=cfg.num_per_camera,
     )
     capture.attach(policy._pi05)
     try:
@@ -297,6 +317,7 @@ def main() -> None:
         capture.detach()
 
     _log(f"done, total wall {time.time()-t_start:.0f}s")
+
 
 if __name__ == "__main__":
     main()

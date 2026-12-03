@@ -33,6 +33,7 @@ import torch
 
 from rlt_so101_dual.core import shape_contract as sc
 from rlt_so101_dual.core.actor import ChunkActor
+from rlt_so101_dual.core.action_transform import constrain_action
 from rlt_so101_dual.core.critic import TwinCritic
 from rlt_so101_dual.core.utils import infer_actor_architecture
 
@@ -245,7 +246,7 @@ def analyse(run: dict, n: int, n_actions: int, device: str, seed: int, beta: flo
     params = [prm for prm in actor.parameters() if prm.requires_grad]
     torch.manual_seed(seed)
     mu_train, _ = actor(s, ref, training=True)
-    q_loss = -critic.min_q(s, mu_train).mean()
+    q_loss = -critic.min_q(s, constrain_action(mu_train, ref, clip_delta)).mean()
     bc_loss = beta * ((mu_train - ref) ** 2).sum(dim=-1).mean()
     g_q = torch.autograd.grad(q_loss, params, retain_graph=True, allow_unused=True)
     g_bc = torch.autograd.grad(bc_loss, params, allow_unused=True)
@@ -254,7 +255,7 @@ def analyse(run: dict, n: int, n_actions: int, device: str, seed: int, beta: flo
 
     grad_bc_train = (2.0 * beta * (mu_train.detach() - ref)).norm(dim=-1)
     mu_q = mu.detach().clone().requires_grad_(True)
-    critic.min_q(s, mu_q).sum().backward()
+    critic.min_q(s, constrain_action(mu_q, ref, clip_delta)).sum().backward()
     grad_q = mu_q.grad.norm(dim=-1)
     # d/dmu of beta*sum((mu-ref)^2) = 2*beta*(mu-ref)
     grad_bc = (2.0 * beta * (mu.detach() - ref)).norm(dim=-1)
@@ -300,17 +301,15 @@ def analyse(run: dict, n: int, n_actions: int, device: str, seed: int, beta: flo
         spread = (alt.max(dim=0).values - alt.min(dim=0).values).mean().item()
 
         # --- Does the actor find anything the critic prefers to the VLA? ----
-        # Two different questions, kept apart:
-        #   objective: what actor_loss actually maximises -- Q at the raw mu.
-        #   executed : what reaches the robot -- ref + clamp(mu - ref, +-delta).
-        # Reporting only one of them, and clamping mu to [-1, 1] on the way,
-        # queried a support domain that matches neither.
+        # Current actor_loss queries the same constrained mean as execution.
+        # This is a diagnostic under the current objective, not a reconstruction
+        # of the pre-alignment objective used by historical checkpoints.
         q_ref = critic.min_q(s, ref).squeeze(-1)
-        adv = critic.min_q(s, mu.detach()).squeeze(-1) - q_ref
+        adv = critic.min_q(s, constrain_action(mu.detach(), ref, clip_delta)).squeeze(-1) - q_ref
         if clip_delta is None:
             adv_exec = None
         else:
-            executed = ref + (mu.detach() - ref).clamp(-clip_delta, clip_delta)
+            executed = constrain_action(mu.detach(), ref, clip_delta)
             adv_exec = critic.min_q(s, executed).squeeze(-1) - q_ref
 
     return {
@@ -395,7 +394,7 @@ def report(res: dict, label: str, beta: float) -> None:
           f"   (should rise with perturbation size)")
     print(f"      Q spread over {res['n_actions']} alternative actions at the same state: {res['spread']:.6f}")
 
-    print(f"\n  [3] Actor advantage, training objective  Q(s,mu) - Q(s,ref) : "
+    print(f"\n  [3] Actor advantage, current objective  Q(s,constrained_mu) - Q(s,ref) : "
           f"{res['adv_mean']:+.6f}   positive on {res['adv_frac_positive']*100:.1f}% of states")
     print(f"      mean |mu - ref| per dim                                  : {res['actor_delta']:.6f}")
     if res.get("adv_exec_mean") is not None:

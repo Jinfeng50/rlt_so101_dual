@@ -64,6 +64,7 @@ class TrainingConfig:
     batch_size: int = 256
     utd_ratio: int = 5
     actor_update_interval: int = 2
+    actor_action_clip_delta: float | None = None
 
 
 @dataclass

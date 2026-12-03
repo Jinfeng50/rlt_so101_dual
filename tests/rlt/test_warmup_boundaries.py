@@ -360,6 +360,19 @@ class TestResumeCompatibility:
         path = self._saved(tmp_path)
         assert self._resume(tmp_path, path) == 1
 
+    def test_old_action_transform_is_refused(self, tmp_path):
+        path = self._saved(tmp_path)
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        state["immutable"].pop("action_transform_version")
+        torch.save(state, path)
+        with pytest.raises(ValueError, match="action_transform_version"):
+            self._resume(tmp_path, path)
+
+    def test_changed_action_bound_is_refused(self, tmp_path):
+        path = self._saved(tmp_path, actor_action_clip_delta=0.1)
+        with pytest.raises(ValueError, match="actor_action_clip_delta"):
+            self._resume(tmp_path, path, policy={"actor_action_clip_delta": 0.05})
+
     def test_changed_gamma_is_refused(self, tmp_path):
         path = self._saved(tmp_path)
         with pytest.raises(ValueError, match="gamma"):

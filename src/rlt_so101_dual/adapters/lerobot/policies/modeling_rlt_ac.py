@@ -1,4 +1,9 @@
-"""RLT actor-critic LeRobot policy."""
+"""LeRobot 策略 ``rlt_ac``: 块级 TD3+BC (冻 VLA + RL-token, 训 Actor/Critic).
+
+冻结骨干在 ``__dict__._rl_token_policy`` (不进 safetensors), 内含 pi0.5+RLToken.
+可训: actor / critic / target_critic. ``forward`` = 一次 critic (+ 按间隔 actor)
+再 soft-update. 真机 ``rlt-so101-dual-online-train`` 与离线 AC 都走这里.
+"""
 
 from __future__ import annotations
 
@@ -31,7 +36,19 @@ from rlt_so101_dual.core.utils import soft_update
 
 log = logging.getLogger(__name__)
 
+
 class ChunkACPolicy(PreTrainedPolicy):
+    """块级 TD3+BC: 冻 VLA 参考 + 可训 Actor/Critic (真机 online 核心策略类).
+
+    Holds frozen backbone in __dict__ (so they don't land in safetensors):
+      * `_rl_token_policy`: RLTokenPolicy (内含冻 pi0.5).
+
+    Trainable (safetensors + optimizer):
+      * `actor` / `critic` / `target_critic`
+
+    forward(batch): 一次 critic 更新; 每 actor_update_interval 再更 actor;
+    每次 critic 后 soft-update target (tau).
+    """
 
     config_class = ChunkACPolicyConfig
     name = "rlt_ac"
@@ -137,9 +154,9 @@ class ChunkACPolicy(PreTrainedPolicy):
                 "ChunkACPolicy requires config.rl_token_pretrained_path "
                 "pointing at a saved RLTokenPolicy checkpoint dir."
             )
-        # The RL-token checkpoint records the VLA path used while learning the
-        # bottleneck, but deployment may deliberately select a relocated or
-        # newer SFT VLA through ChunkACPolicyConfig.vla_pretrained_path. Loading
+        # The RL-token checkpoint records the VLA used while learning the
+        # bottleneck. Deployment may relocate those same weights through
+        # ChunkACPolicyConfig.vla_pretrained_path, but must not replace them. Loading
         # RLTokenPolicy without an explicit config silently ignores that AC
         # setting and resurrects the checkpoint's stale path. Besides failing
         # after checkpoints are copied between machines, this can make the
@@ -156,6 +173,15 @@ class ChunkACPolicy(PreTrainedPolicy):
                 f"{self.config.rl_token_pretrained_path!r}, got config type "
                 f"{type(rl_token_cfg).__name__}."
             )
+        from rlt_so101_dual.adapters.lerobot.checkpoint_binding import validate_vla_binding
+
+        # Fingerprinted checkpoints are validated in RLTokenPolicy before loading
+        # the VLA. Legacy ones must be checked before overwriting their source path.
+        if not rl_token_cfg.vla_fingerprint:
+            validate_vla_binding(rl_token_cfg.vla_pretrained_path, self.config.vla_pretrained_path, None)
+        for field in ("token_pool_size", "image_only", "active_camera_indices", "num_per_camera"):
+            # Token preprocessing belongs to the trained encoder, not to AC CLI defaults.
+            setattr(self.config, field, copy.deepcopy(getattr(rl_token_cfg, field)))
         rl_token_cfg.vla_pretrained_path = self.config.vla_pretrained_path
         rl_token_cfg.vla_dtype = self.config.vla_dtype
         rl_token_cfg.device = self.config.device
@@ -164,6 +190,8 @@ class ChunkACPolicy(PreTrainedPolicy):
             config=rl_token_cfg,
         )
         for p in policy.parameters():
+            p.requires_grad = False
+        for p in policy._pi05.parameters():
             p.requires_grad = False
         policy.eval()
         return policy
@@ -245,6 +273,7 @@ class ChunkACPolicy(PreTrainedPolicy):
             target_q_clip=self.config.target_q_clip,
             target_policy_noise=getattr(self.config, "target_policy_noise", 0.0),
             target_noise_clip=getattr(self.config, "target_noise_clip", 0.5),
+            action_clip_delta=self.config.actor_action_clip_delta,
         )
         soft_update(self.target_critic, self.critic, self.config.tau)
         self._critic_step += 1
@@ -273,7 +302,10 @@ class ChunkACPolicy(PreTrainedPolicy):
         for p in critic_params:
             p.requires_grad_(False)
         try:
-            return actor_loss(self.actor, self.critic, tx, beta=self.config.beta)
+            return actor_loss(
+                self.actor, self.critic, tx, beta=self.config.beta,
+                action_clip_delta=self.config.actor_action_clip_delta,
+            )
         finally:
             for p in critic_params:
                 p.requires_grad_(True)
@@ -302,6 +334,8 @@ class ChunkACPolicy(PreTrainedPolicy):
                 token_pool_size=self.config.token_pool_size,
                 image_only=self.config.image_only,
                 num_image_tokens=self._compute_num_image_tokens(),
+                active_camera_indices=self.config.active_camera_indices,
+                num_per_camera=self.config.num_per_camera,
             )
             self._prefix_capture.attach(self._rl_token_policy._pi05)
         return self.modifier
@@ -331,8 +365,8 @@ class ChunkACPolicy(PreTrainedPolicy):
         pi05 = self._rl_token_policy._pi05
         pwx = pi05.model.paligemma_with_expert
         vision_cfg = pwx.paligemma.config.vision_config
-        tokens_per_camera = (self.config.image_resolution[0] // vision_cfg.patch_size) ** 2
-        return tokens_per_camera * len(self.config.camera_keys)
+        tokens_per_camera = (pi05.config.image_resolution[0] // vision_cfg.patch_size) ** 2
+        return tokens_per_camera * len(pi05.config.image_features)
 
     def configure_rtc(
         self,

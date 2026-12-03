@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 
 from rlt_so101_dual.core.actor import ChunkActor
+from rlt_so101_dual.core.action_transform import constrain_action
 from rlt_so101_dual.core.config import RLTConfig
 from rlt_so101_dual.core.interfaces import Observation, VLAOutput
 from rlt_so101_dual.core.rl_token import RLTokenModule
@@ -121,6 +122,9 @@ class RLTPolicy(nn.Module):
         action_flat, mu_flat = self.actor.sample(state_vec, ref_flat)
         if deterministic:
             action_flat = mu_flat
+        bound = self.config.training.actor_action_clip_delta
+        action_flat = constrain_action(action_flat, ref_flat, bound)
+        mu_flat = constrain_action(mu_flat, ref_flat, bound)
         C = self.config.chunk_length
         action_chunk = unflatten_chunk(action_flat, C)
         mu_chunk = unflatten_chunk(mu_flat, C)

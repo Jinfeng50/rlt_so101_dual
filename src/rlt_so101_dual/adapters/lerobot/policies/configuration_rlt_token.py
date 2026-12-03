@@ -27,6 +27,8 @@ class RLTokenPolicyConfig(PreTrainedConfig):
     vla_pretrained_path: str = "lerobot/pi05_base"
     vla_revision: str | None = None
     vla_dtype: str = "bfloat16"
+    vla_fingerprint: str | None = None
+    preprocessing_version: int = 0
 
     # --- RL Token encoder + decoder ---
     rl_token_dim: int = 2048
@@ -78,7 +80,7 @@ class RLTokenPolicyConfig(PreTrainedConfig):
     max_action_dim: int = sc.PI05_MAX_DIM
     image_resolution: tuple[int, int] = (224, 224)
     tokenizer_max_length: int = 200
-    tokenizer_path: str = "google/paligemma-3b-pt-224"
+    tokenizer_path: str | None = None
 
     @classmethod
     def ensure_registered(cls) -> None:

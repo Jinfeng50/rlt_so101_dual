@@ -8,6 +8,9 @@ import pytest
 
 def test_transition_cache_v2_passes_video_backend(monkeypatch, tmp_path):
     module = pytest.importorskip("rlt_so101_dual.cli.build_transition_cache_v2")
+    from lerobot.configs.policies import PreTrainedConfig
+    cfg = module.RLTokenPolicyConfig(vla_pretrained_path="/tmp/vla", device="cpu")
+    monkeypatch.setattr(PreTrainedConfig, "from_pretrained", lambda path: cfg)
 
     captured = {}
 
@@ -47,7 +50,7 @@ def test_transition_cache_v2_passes_video_backend(monkeypatch, tmp_path):
             pass
 
     monkeypatch.setattr(module, "LeRobotDataset", FakeDataset)
-    monkeypatch.setattr(module.RLTokenPolicy, "from_pretrained", lambda path: FakePolicy())
+    monkeypatch.setattr(module.RLTokenPolicy, "from_pretrained", lambda path, config: FakePolicy())
     monkeypatch.setattr(module, "PrefixOutputCapture", FakeCapture)
     monkeypatch.setattr(module, "make_rlt_token_pre_post_processors", lambda config: (object(), object()))
     monkeypatch.setattr(

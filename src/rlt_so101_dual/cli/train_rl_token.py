@@ -1,27 +1,31 @@
-"""CLI: train RL Token (Stage B)."""
-
 #!/usr/bin/env python
+"""CLI: ``rlt-so101-dual-train-rl-token`` - 在演示数据上训 RL Token 重建.
+
+流水线位置 (π0.5 SFT 之后):
+  demo -> VLA tokens -> RLToken encode/decode 重建 -> 保存 checkpoint
+
+产出供 build-transition-cache / rlt_ac / online-train 加载.
+权威超参: configs/rlt/so101_dual_rlt.yaml; task 字符串须与采集一致.
+"""
 from __future__ import annotations
 
 import argparse
-import sys
+import json
 import time
 from pathlib import Path
 
 import torch
 
-SCRIPT_ROOT = Path(__file__).resolve().parent
-if str(SCRIPT_ROOT) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_ROOT))
-
-from rlt_so101_dual.cli.common import build_pi05_policy, configure_logging, load_training_config
+from rlt_so101_dual.cli.common import configure_logging, load_training_config
 
 logger = configure_logging(__name__)
 
+
 def parse_args() -> argparse.Namespace:
+    """解析 CLI; None 项表示沿用 YAML demo_adaptation / rl_token."""
     parser = argparse.ArgumentParser(description="Train the RL token module on a raw demo dataset.")
-    parser.add_argument("--model-path", default="lerobot/pi05_base")
-    parser.add_argument("--demo-dataset-path", default=None)
+    parser.add_argument("--model-path", required=True, help="Local SFT checkpoint including saved processors.")
+    parser.add_argument("--demo-dataset-path", required=True)
     parser.add_argument("--config", default=None, help="Path to an RLT YAML config.")
     parser.add_argument("--output-dir", default="outputs/rl_token")
     parser.add_argument("--device", default="cuda")
@@ -47,110 +51,146 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tokenizer-path", default=None, help="PaliGemma tokenizer repo id or local snapshot path.")
     return parser.parse_args()
 
+
 def main() -> None:
     args = parse_args()
-
-    from rlt_so101_dual.core.algorithm import RLTAlgorithm
-    from rlt_so101_dual.adapters.lerobot.demo_loader import make_demo_loader
-    from rlt_so101_dual.core.trainer import demo_adaptation
+    from rlt_so101_dual.adapters.lerobot.checkpoint_binding import (
+        PREPROCESSING_VERSION, checkpoint_fingerprint,
+    )
+    from rlt_so101_dual.adapters.lerobot.demo_loader import make_demo_loader, prepare_token_batch
+    from rlt_so101_dual.adapters.lerobot.policies.configuration_rlt_token import RLTokenPolicyConfig
+    from rlt_so101_dual.adapters.lerobot.policies.modeling_rlt_token import (
+        RLTokenPolicy, _load_pi05_config_from_dir,
+    )
+    from rlt_so101_dual.adapters.lerobot.policies.processor_rlt_common import load_sft_pi05_processors
+    from rlt_so101_dual.core.trainer import _cosine_lr
 
     config = load_training_config(args.config)
-    if args.steps is not None:
-        config.demo_adaptation.steps = args.steps
-    if args.batch_size is not None:
-        config.demo_adaptation.batch_size = args.batch_size
-    if args.lr is not None:
-        config.demo_adaptation.lr = args.lr
-    config.demo_adaptation.vla_ft_weight = args.vla_ft_weight
-    if args.num_rl_tokens is not None:
-        config.rl_token.num_rl_tokens = args.num_rl_tokens
-    if args.enc_layers is not None:
-        config.rl_token.enc_layers = args.enc_layers
-    if args.dec_layers is not None:
-        config.rl_token.dec_layers = args.dec_layers
+    train = config.demo_adaptation
+    for key in ("steps", "batch_size", "lr"):
+        if getattr(args, key) is not None:
+            setattr(train, key, getattr(args, key))
+    if train.steps <= 0 or train.batch_size <= 0 or args.save_every <= 0:
+        raise ValueError("steps, batch_size and save_every must be positive")
+    if args.vla_cache_dir:
+        logger.info("Local SFT loading does not use --vla-cache-dir.")
+    for arg, field in (("num_rl_tokens", "num_rl_tokens"), ("enc_layers", "enc_layers"),
+                       ("dec_layers", "dec_layers")):
+        if getattr(args, arg) is not None:
+            setattr(config.rl_token, field, getattr(args, arg))
 
-    active_cameras = args.active_cameras.split(",") if args.active_cameras else None
-
-    logger.info("Loading pi0.5 from %s", args.model_path)
-    policy = build_pi05_policy(
-        config=config,
-        model_path=args.model_path,
-        task_instruction=args.task_instruction,
-        device=args.device,
-        token_pool_size=args.token_pool_size,
-        dtype=args.dtype,
-        vla_cache_dir=args.vla_cache_dir,
-        image_only=args.image_only,
-        active_cameras=active_cameras,
-        tokenizer_path=args.tokenizer_path,
+    vla_path = str(Path(args.model_path).expanduser().resolve())
+    vla_cfg = _load_pi05_config_from_dir(vla_path)
+    # The same saved processors used by online: normalize raw state/actions,
+    # rename cameras and build/tokenize the native PI05 state prompt.
+    preprocessor, postprocessor = load_sft_pi05_processors(vla_path, args.tokenizer_path, device=args.device)
+    fingerprint = checkpoint_fingerprint(vla_path)
+    active = None
+    if args.active_cameras:
+        rename = {}
+        for step in preprocessor.steps:
+            rename.update(getattr(step, "rename_map", {}))
+        order = list(vla_cfg.image_features)
+        active = []
+        for camera in args.active_cameras.split(","):
+            key = f"observation.images.{camera.strip()}"
+            key = rename.get(key, key)
+            if key not in order:
+                raise ValueError(f"Active camera {camera!r} is absent from SFT image features: {order}")
+            active.append(order.index(key))
+        active = sorted(set(active))
+    cfg = RLTokenPolicyConfig(
+        vla_pretrained_path=vla_path, vla_fingerprint=fingerprint,
+        preprocessing_version=PREPROCESSING_VERSION, device=args.device,
+        vla_dtype=args.dtype, rl_token_dim=config.rl_token.token_dim,
+        rl_token_nhead=config.rl_token.nhead, rl_token_enc_layers=config.rl_token.enc_layers,
+        rl_token_dec_layers=config.rl_token.dec_layers, rl_token_ff_dim=config.rl_token.ff_dim,
+        rl_token_num_rl_tokens=config.rl_token.num_rl_tokens,
+        token_pool_size=args.token_pool_size, image_only=args.image_only or active is not None,
+        active_camera_indices=active, norm_gamma=args.norm_gamma, norm_stats_path=args.norm_stats,
+        vla_ft_weight=args.vla_ft_weight, action_dim=config.action_dim, proprio_dim=config.proprio_dim,
+        camera_keys=list(config.cameras), chunk_size=vla_cfg.chunk_size,
+        image_resolution=vla_cfg.image_resolution, tokenizer_path=args.tokenizer_path,
+        tokenizer_max_length=vla_cfg.tokenizer_max_length, push_to_hub=False,
     )
-    algorithm = RLTAlgorithm(policy, config)
-    logger.info(
-        "Policy ready. RL token params: %.1fM",
-        sum(parameter.numel() for parameter in policy.rl_token.parameters()) / 1e6,
-    )
-
-    rl_token_full = algorithm.build_rl_token_full(args.device)
-    start_step = 0
-    prior_losses = None
-    if args.resume_checkpoint:
-        checkpoint = torch.load(args.resume_checkpoint, map_location=args.device, weights_only=False)
-        rl_token_full.load_state_dict(checkpoint["rl_token_state_dict"], strict=False)
-        start_step = checkpoint.get("step", 0)
-        prior_losses = checkpoint.get("losses", [])
-        logger.info("Resumed RL token checkpoint at step %d", start_step)
-
-    dim_std = None
-    if args.norm_stats:
-        stats = torch.load(args.norm_stats, map_location=args.device, weights_only=False)
-        dim_std = stats["std"].to(args.device)
-        logger.info("Loaded dim_std from %s (shape=%s, gamma=%.2f)", args.norm_stats, tuple(dim_std.shape), args.norm_gamma)
-
-    demo_loader = make_demo_loader(
-        dataset_path=args.demo_dataset_path,
-        batch_size=config.demo_adaptation.batch_size,
-        chunk_length=config.vla_horizon,
-        num_workers=args.num_workers,
-        device=args.device,
-    )
-    trainable_parameters = list(rl_token_full.parameters())
+    policy = RLTokenPolicy(cfg).to(args.device).train()
+    cfg.num_per_camera = policy._num_image_tokens // len(vla_cfg.image_features)
+    params = list(policy.rl_token.parameters())
     if args.vla_ft_weight > 0:
-        trainable_parameters.extend(policy.vla.parameters())
-    optimizer = torch.optim.Adam(trainable_parameters, lr=config.demo_adaptation.lr)
+        params += list(policy._pi05.parameters())
+    optimizer = torch.optim.Adam(params, lr=train.lr)
+    metadata = {
+        "vla_model": vla_path, "vla_fingerprint": fingerprint,
+        "preprocessing_version": PREPROCESSING_VERSION, "dataset": args.demo_dataset_path,
+        "task_instruction": args.task_instruction, "image_only": cfg.image_only,
+        "active_camera_indices": active, "num_per_camera": cfg.num_per_camera,
+        "token_pool_size": cfg.token_pool_size, "num_rl_tokens": cfg.rl_token_num_rl_tokens,
+        "nhead": cfg.rl_token_nhead, "norm_gamma": args.norm_gamma, "norm_stats": args.norm_stats,
+        "vla_ft_weight": args.vla_ft_weight, "vla_dtype": args.dtype,
+        "action_dim": cfg.action_dim, "proprio_dim": cfg.proprio_dim,
+        "camera_keys": cfg.camera_keys,
+    }
+    start_step, losses = 0, []
+    if args.resume_checkpoint:
+        ckpt = torch.load(args.resume_checkpoint, map_location="cpu", weights_only=False)
+        previous = ckpt.get("metadata", {})
+        for key in ("preprocessing_version", "vla_fingerprint", "task_instruction", "image_only",
+                    "active_camera_indices", "token_pool_size", "nhead", "norm_gamma", "norm_stats",
+                    "vla_ft_weight", "vla_dtype"):
+            if previous.get(key) != metadata[key]:
+                raise ValueError(f"Cannot resume: {key} differs or is missing. Legacy Stage2 needs retraining.")
+        policy.rl_token.load_state_dict(ckpt["rl_token_state_dict"], strict=True)
+        if args.vla_ft_weight > 0:
+            policy._pi05.load_state_dict(ckpt["vla_state_dict"], strict=True)
+        optimizer.load_state_dict(ckpt["optimizer"])
+        start_step, losses = ckpt["step"], list(ckpt["losses"])
 
-    logger.info(
-        "Training RL token: steps=%d batch_size=%d lr=%.2e",
-        config.demo_adaptation.steps,
-        config.demo_adaptation.batch_size,
-        config.demo_adaptation.lr,
+    # Raw units and original resolution; preprocessing happens exactly once below.
+    loader = make_demo_loader(
+        dataset_path=args.demo_dataset_path, batch_size=train.batch_size,
+        chunk_length=cfg.chunk_size, image_size=None, num_workers=args.num_workers, device="cpu",
     )
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def save(step):
+        checkpoint = {"rl_token_state_dict": policy.rl_token.state_dict(), "step": step,
+                      "losses": losses, "metadata": metadata, "optimizer": optimizer.state_dict()}
+        if args.vla_ft_weight > 0:
+            checkpoint["vla_state_dict"] = policy._pi05.state_dict()
+        torch.save(checkpoint, out / "demo_adapt_checkpoint.pt")
+        (out / "losses.json").write_text(json.dumps(losses))
+        policy.save_pretrained(out / "pretrained_model")
+        preprocessor.save_pretrained(out / "pretrained_model")
+        postprocessor.save_pretrained(out / "pretrained_model")
+
     start_time = time.time()
-    losses = demo_adaptation(
-        algorithm=algorithm,
-        config=config,
-        demo_loader=demo_loader,
-        demo_optimizer=optimizer,
-        rl_token_full=rl_token_full,
-        save_dir=args.output_dir,
-        save_every=args.save_every,
-        start_step=start_step,
-        prior_losses=prior_losses,
-        metadata={
-            "vla_model": args.model_path,
-            "dataset": args.demo_dataset_path,
-            "image_only": args.image_only,
-            "active_cameras": active_cameras,
-            "num_rl_tokens": config.rl_token.num_rl_tokens,
-            "norm_gamma": args.norm_gamma,
-            "norm_stats": args.norm_stats,
-        },
-        dim_std=dim_std,
-        norm_gamma=args.norm_gamma,
-    )
-    elapsed = time.time() - start_time
-    final_loss = losses[-1] if losses else 0.0
-    avg_last_100 = sum(losses[-100:]) / min(len(losses), 100) if losses else 0.0
-    logger.info("RL token training finished in %.1fs. final=%.4f avg100=%.4f", elapsed, final_loss, avg_last_100)
+    for step in range(start_step, train.steps):
+        obs, actions = next(loader)
+        batch = prepare_token_batch(obs, actions, preprocessor, args.task_instruction)
+        missing = set(vla_cfg.image_features) - batch.keys()
+        if missing:
+            raise ValueError(f"SFT camera mapping missing from processed training batch: {sorted(missing)}")
+        lr = _cosine_lr(step, train.warmup_steps, train.steps, train.lr, train.min_lr)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+        optimizer.zero_grad(set_to_none=True)
+        loss, _ = policy(batch)
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Nonfinite Stage2 loss at step {step}")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(params, train.grad_clip_norm, error_if_nonfinite=True)
+        optimizer.step()
+        losses.append(loss.item())
+        if step % 100 == 0:
+            logger.info("Step %d/%d loss=%.6f lr=%.2e", step + 1, train.steps, losses[-1], lr)
+        if (step + 1) % args.save_every == 0 or step + 1 == train.steps:
+            save(step + 1)
+    if start_step >= train.steps:
+        save(start_step)
+    logger.info("RL Token complete in %.1fs; online policy: %s", time.time() - start_time,
+                out / "pretrained_model")
+
 
 if __name__ == "__main__":
     main()
